@@ -9,12 +9,16 @@ Tests for:
 - get_user_sonarr_settings() database queries
 - delete_sonarr_series() deletion handling
 - delete_series_by_tmdb_id() combined lookup and delete
+- get_sonarr_upgrades_since() the deletions that tell an upgrade from a new episode
 """
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
+from httpx import Response
 
 from app.database import UserSettings
 from app.services.sonarr import (
@@ -22,13 +26,17 @@ from app.services.sonarr import (
     delete_sonarr_series,
     get_decrypted_sonarr_api_key,
     get_sonarr_complete_seasons,
+    get_sonarr_history_since,
     get_sonarr_series_by_tmdb_id,
     get_sonarr_tmdb_to_slug_map,
+    get_sonarr_upgrades_since,
     get_user_sonarr_settings,
     save_sonarr_settings,
     validate_sonarr_connection,
 )
 from tests.conftest import TestingAsyncSessionLocal
+
+SINCE = datetime(2026, 1, 15, 10, 30, tzinfo=UTC)
 
 
 class TestValidateSonarrConnection:
@@ -1097,7 +1105,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert 12345 in result
@@ -1121,7 +1129,7 @@ class TestGetSonarrHistorySince:
             await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             mock_client.get.assert_called_once()
@@ -1149,7 +1157,7 @@ class TestGetSonarrHistorySince:
             await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "my-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             call_args = mock_client.get.call_args
@@ -1172,7 +1180,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert result == {}
@@ -1192,7 +1200,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "invalid-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert result == {}
@@ -1210,7 +1218,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://slow.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert result == {}
@@ -1228,7 +1236,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://nonexistent.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert result == {}
@@ -1264,7 +1272,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             # Should only have entry for series with TMDB ID
@@ -1309,7 +1317,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             assert len(result) == 2
@@ -1346,7 +1354,7 @@ class TestGetSonarrHistorySince:
             result = await get_sonarr_history_since(
                 "https://sonarr.example.com",
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             episode = result[12345][0]
@@ -1371,12 +1379,106 @@ class TestGetSonarrHistorySince:
             await get_sonarr_history_since(
                 "https://sonarr.example.com/",  # Trailing slash
                 "test-api-key",
-                days_back=7,
+                since=SINCE,
             )
 
             call_args = mock_client.get.call_args
             url = call_args[0][0]
             assert "//api" not in url
+
+
+class TestGetSonarrUpgradesSince:
+    """Tests for get_sonarr_upgrades_since: what tells an upgrade from a new episode."""
+
+    def _deletion(self, tmdb_id: int | None, season: int, episode: int, reason: str) -> dict:
+        series = {} if tmdb_id is None else {"tmdbId": tmdb_id}
+        return {
+            "series": series,
+            "episode": {"seasonNumber": season, "episodeNumber": episode},
+            "data": {"reason": reason},
+        }
+
+    @respx.mock
+    async def test_returns_one_entry_per_upgrade_deletion_by_tmdb_id(self) -> None:
+        respx.get("https://sonarr.example.com/api/v3/history/since").mock(
+            return_value=Response(
+                200,
+                json=[
+                    self._deletion(600, 1, 2, "Upgrade"),
+                    self._deletion(600, 1, 2, "Upgrade"),
+                    self._deletion(700, 3, 4, "Upgrade"),
+                ],
+            )
+        )
+
+        result = await get_sonarr_upgrades_since("https://sonarr.example.com", "key", SINCE)
+
+        assert result == {
+            600: [{"season": 1, "episode": 2}, {"season": 1, "episode": 2}],
+            700: [{"season": 3, "episode": 4}],
+        }
+
+    @respx.mock
+    async def test_leaves_out_other_deletions_and_entries_without_a_tmdb_id(self) -> None:
+        respx.get("https://sonarr.example.com/api/v3/history/since").mock(
+            return_value=Response(
+                200,
+                json=[
+                    self._deletion(600, 1, 1, "Manual"),
+                    self._deletion(600, 1, 2, "MissingFromDisk"),
+                    self._deletion(None, 1, 3, "Upgrade"),
+                ],
+            )
+        )
+
+        assert await get_sonarr_upgrades_since("https://sonarr.example.com", "key", SINCE) == {}
+
+    @respx.mock
+    async def test_asks_for_the_deletions_since_the_cutoff_with_the_api_key(self) -> None:
+        route = respx.get("https://sonarr.example.com/api/v3/history/since").mock(
+            return_value=Response(200, json=[])
+        )
+
+        await get_sonarr_upgrades_since("https://sonarr.example.com/", "key", SINCE)
+
+        request = route.calls.last.request
+        assert request.headers["X-Api-Key"] == "key"
+        assert request.url.params["eventType"] == "episodeFileDeleted"
+        assert request.url.params["date"] == "2026-01-15T10:30:00Z"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            Response(500),
+            Response(200, text="not json"),
+            httpx.ConnectError("down"),
+            httpx.ReadTimeout("slow"),
+        ],
+    )
+    @respx.mock
+    async def test_returns_none_on_any_error(self, answer: Response | Exception) -> None:
+        """Not knowing the deletions is not the same as there being none."""
+        route = respx.get("https://sonarr.example.com/api/v3/history/since")
+        if isinstance(answer, Exception):
+            route.mock(side_effect=answer)
+        else:
+            route.mock(return_value=answer)
+
+        assert await get_sonarr_upgrades_since("https://sonarr.example.com", "key", SINCE) is None
+
+
+class TestGetSonarrHistorySinceCutoff:
+    @respx.mock
+    async def test_asks_for_the_imports_since_the_cutoff(self) -> None:
+        route = respx.get("https://sonarr.example.com/api/v3/history/since").mock(
+            return_value=Response(200, json=[])
+        )
+
+        await get_sonarr_history_since("https://sonarr.example.com", "key", SINCE)
+
+        request = route.calls.last.request
+        assert request.url.params["eventType"] == "downloadFolderImported"
+        assert request.url.params["date"] == "2026-01-15T10:30:00Z"
 
 
 class TestGetSonarrCompleteSeasons:

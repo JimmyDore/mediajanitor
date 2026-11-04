@@ -13,7 +13,7 @@ same list when its failure starts, goes on or ends.
 import logging
 import re
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TypedDict, cast
 
 from fastapi import BackgroundTasks
 from sqlalchemy import func, select
@@ -35,7 +35,7 @@ APP_SLUG = "mediajanitor"
 APP_NAME = "Media Janitor"
 NIGHTLY_SYNC_TASK = "mediajanitor-sync"
 TITLES_SHOWN = 3
-TITLE_MAX = 80
+ALERT_TITLE_MAX = 80
 CONTEXT_MAX = 300
 ERROR_MAX = 200
 ALERTS_MAX = 20
@@ -81,10 +81,14 @@ def _reporting_email(settings: Settings) -> str:
     return settings.hub_alert_user_email.strip().lower()
 
 
+def _is_reporting_account(settings: Settings, user_email: str) -> bool:
+    return user_email.strip().lower() == _reporting_email(settings)
+
+
 def _hub_settings_for(user_email: str) -> Settings | None:
     """The settings when they are set and `user_email` is the reporting account (any case)."""
     settings = _hub_settings()
-    if settings is None or user_email.strip().lower() != _reporting_email(settings):
+    if settings is None or not _is_reporting_account(settings, user_email):
         return None
     return settings
 
@@ -105,12 +109,14 @@ async def build_snapshot(
     user_id: int,
     frontend_url: str,
     failure: SyncFailure | None = None,
+    *,
+    push: bool | None = None,
 ) -> Snapshot:
     """Build the App alerts snapshot of the reporting account from the cached data:
     its own alerts first, then the other accounts' failures, up to what the Hub takes.
 
-    It pushes only when the account has alerts of its own: another account's failure
-    pushes once, when it starts, from that account's sync.
+    Unless `push` says otherwise, it pushes only when the account has alerts of its own:
+    another account's failure pushes once, when it starts, from that account's sync.
     """
     home = f"{frontend_url.rstrip('/')}/"
     summary = await get_content_summary(db, user_id)
@@ -159,7 +165,10 @@ async def build_snapshot(
 
     others = await _other_accounts_alerts(db, user_id, home)
     return Snapshot(
-        name=APP_NAME, url=home, push=bool(alerts), alerts=[*alerts, *others][:ALERTS_MAX]
+        name=APP_NAME,
+        url=home,
+        push=bool(alerts) if push is None else push,
+        alerts=[*alerts, *others][:ALERTS_MAX],
     )
 
 
@@ -189,8 +198,9 @@ async def _other_accounts_alerts(
         alerts.append(
             AppAlert(
                 key=f"sync-failed-user-{user_id}",
-                title=f"Sync failed · {email}"[:TITLE_MAX],
-                context=_failure_context(_stored_failure(status, error)),
+                title=f"Sync failed · {email}"[:ALERT_TITLE_MAX],
+                # the query keeps FAILING_STATUSES only: a status is always there
+                context=_failure_context(_stored_failure(cast(str, status), error)),
                 url=home,
             )
         )
@@ -202,6 +212,7 @@ async def report_sync_end(
     user_id: int,
     user_email: str,
     failure: SyncFailure | None = None,
+    *,
     scheduled: bool = False,
     was_failing: bool = False,
 ) -> None:
@@ -234,7 +245,7 @@ async def _send_snapshot(
         if settings is None or not settings.hub_app_alert_token:
             return
         snapshot: Snapshot | None
-        if user_email.strip().lower() == _reporting_email(settings):
+        if _is_reporting_account(settings, user_email):
             snapshot = await build_snapshot(db, user_id, settings.frontend_url, failure)
         else:
             snapshot = await _snapshot_for_other_account(db, settings, failure, was_failing)
@@ -273,9 +284,13 @@ async def _snapshot_for_other_account(
     if reporting_user_id is None:
         return None
     own_failure = await _last_sync_failure(db, reporting_user_id)
-    snapshot = await build_snapshot(db, reporting_user_id, settings.frontend_url, own_failure)
-    snapshot["push"] = failure is not None and not was_failing
-    return snapshot
+    return await build_snapshot(
+        db,
+        reporting_user_id,
+        settings.frontend_url,
+        own_failure,
+        push=failure is not None and not was_failing,
+    )
 
 
 async def _reporting_user_id(db: AsyncSession, settings: Settings) -> int | None:
@@ -300,9 +315,9 @@ async def _ping_nightly_sync(user_email: str) -> None:
 _STORED_FAILURE = re.compile(r"^(?P<service>\w+) sync failed: (?P<error>.*)$", re.DOTALL)
 
 
-def _stored_failure(status: str | None, error: str | None) -> SyncFailure:
-    """A failure read back from a stored sync status and error."""
-    text = error or status or "failed"
+def _stored_failure(status: str, error: str | None) -> SyncFailure:
+    """A failure read back from a stored sync status, one of FAILING_STATUSES, and error."""
+    text = error or status
     match = _STORED_FAILURE.match(text)
     if match:
         return SyncFailure(match["service"], match["error"])
@@ -346,8 +361,7 @@ async def refresh_app_alerts(
         if settings is None or not settings.hub_app_alert_token:
             return
         failure = await _last_sync_failure(db, user_id)
-        snapshot = await build_snapshot(db, user_id, settings.frontend_url, failure)
-        snapshot["push"] = False
+        snapshot = await build_snapshot(db, user_id, settings.frontend_url, failure, push=False)
         background_tasks.add_task(
             send_app_alerts,
             settings.hub_base_url,

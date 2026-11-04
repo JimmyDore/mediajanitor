@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypedDict, cast
 
 import httpx
@@ -62,7 +62,7 @@ async def trigger_jellyfin_library_refresh(server_url: str, api_key: str) -> boo
                 return True
             else:
                 logger.warning(
-                    f"Failed to trigger Jellyfin library refresh: " f"status={response.status_code}"
+                    f"Failed to trigger Jellyfin library refresh: status={response.status_code}"
                 )
                 return False
 
@@ -241,7 +241,7 @@ async def wait_for_jellyfin_scan_completion(
 
                 state = refresh_task.get("State", "Unknown")
                 logger.info(
-                    f"Jellyfin library scan status: {state} " f"(poll {poll_count + 1}/{max_polls})"
+                    f"Jellyfin library scan status: {state} (poll {poll_count + 1}/{max_polls})"
                 )
 
                 if state == "Idle":
@@ -2017,7 +2017,12 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
             db, user_id, "failed", error=error_message, media_count=0, requests_count=0
         )
         await report_sync_end(
-            db, user_id, user_email, SyncFailure("Jellyfin", str(e)), scheduled, was_failing
+            db,
+            user_id,
+            user_email,
+            SyncFailure("Jellyfin", str(e)),
+            scheduled=scheduled,
+            was_failing=was_failing,
         )
         return {
             "status": "failed",
@@ -2055,8 +2060,10 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
                     if sonarr_api_key:
                         # Use recently_available_days setting, default to 7
                         days_back = settings.recently_available_days or 7
+                        # One cutoff for both reads below: an upgrade between two would look new
+                        since = datetime.now(UTC) - timedelta(days=days_back)
                         raw_history = await get_sonarr_history_since(
-                            settings.sonarr_server_url, sonarr_api_key, days_back
+                            settings.sonarr_server_url, sonarr_api_key, since
                         )
                         # Cast TypedDict to dict for compatibility with raw_data storage
                         if raw_history:
@@ -2071,7 +2078,7 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
                         )
                         # What tells a new episode from an upgrade in the Media news report
                         sonarr_upgrades = await get_sonarr_upgrades_since(
-                            settings.sonarr_server_url, sonarr_api_key, days_back
+                            settings.sonarr_server_url, sonarr_api_key, since
                         )
                 except Exception as e:
                     # Sonarr history failure is not critical - continue without it
@@ -2130,7 +2137,9 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
         requests_count=requests_count,
     )
 
-    await report_sync_end(db, user_id, user_email, failure, scheduled, was_failing)
+    await report_sync_end(
+        db, user_id, user_email, failure, scheduled=scheduled, was_failing=was_failing
+    )
 
     return {
         "status": final_status,

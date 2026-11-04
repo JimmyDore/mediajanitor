@@ -91,8 +91,8 @@ async def _report_unhandled_failure(
                 user_id,
                 user.email,
                 SyncFailure("Sync", error_message),
-                scheduled,
-                was_failing,
+                scheduled=scheduled,
+                was_failing=was_failing,
             )
     except Exception as e:
         logger.warning(f"Failed to report sync failure to the Hub for user {user_id}: {e!r}")

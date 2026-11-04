@@ -8,7 +8,7 @@ import pytest
 import respx
 from httpx import Response
 
-from app.services.hub import send_app_alerts, send_ping
+from app.services.hub import send_app_alerts, send_media_arrivals, send_ping
 
 HUB = "https://hub.example.test/"
 SNAPSHOT = {"name": "Media Janitor", "url": "https://mj.example.test/", "push": True, "alerts": []}
@@ -53,6 +53,39 @@ class TestSendAppAlerts:
 
         assert accepted is False
         assert any("Hub" in r.getMessage() for r in caplog.records if r.levelname == "WARNING")
+
+
+class TestSendMediaArrivals:
+    REPORT = {"movies": [], "episodes": [], "season_totals": {}}
+
+    @respx.mock
+    async def test_puts_the_report_with_the_apps_token(self) -> None:
+        route = respx.put("https://hub.example.test/api/media-arrivals/mediajanitor").mock(
+            return_value=Response(200, text="OK")
+        )
+
+        accepted = await send_media_arrivals(HUB, "mediajanitor", "app-token", self.REPORT)
+
+        assert accepted is True
+        request = route.calls.last.request
+        assert request.headers["Authorization"] == "Bearer app-token"
+        assert json.loads(request.content) == self.REPORT
+
+    @respx.mock
+    async def test_an_error_status_returns_false(self) -> None:
+        respx.put("https://hub.example.test/api/media-arrivals/mediajanitor").mock(
+            return_value=Response(422)
+        )
+
+        assert await send_media_arrivals(HUB, "mediajanitor", "app-token", self.REPORT) is False
+
+    @respx.mock
+    async def test_a_timeout_returns_false(self) -> None:
+        respx.put("https://hub.example.test/api/media-arrivals/mediajanitor").mock(
+            side_effect=httpx.ReadTimeout("too slow")
+        )
+
+        assert await send_media_arrivals(HUB, "mediajanitor", "app-token", self.REPORT) is False
 
 
 class TestSendPing:

@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import CachedJellyseerrRequest
 from app.services.content_analysis import parse_jellyfin_datetime
 
-AVAILABLE = 5  # media.status, not the request's status
-TITLE_MAX = 500
+MEDIA_STATUS_AVAILABLE = 5  # media.status, not the request's status
+MEDIA_TITLE_MAX = 500
 GENRE_MAX = 100
 
 
@@ -56,7 +56,7 @@ def _title(request: CachedJellyseerrRequest) -> str | None:
     falls back on (`TMDB-<id>`), which must never reach a message."""
     for title in (request.title_fr, request.title):
         if title and title != f"TMDB-{request.tmdb_id}" and _is_visible(title):
-            return title[:TITLE_MAX]
+            return title[:MEDIA_TITLE_MAX]
     return None
 
 
@@ -74,7 +74,7 @@ def _year(release_date: str | None) -> int | None:
     return year if year >= 1 else None
 
 
-def _date(text: str | None) -> datetime | None:
+def _parse_date(text: str | None) -> datetime | None:
     at = parse_jellyfin_datetime(text)
     if at is None:
         return None
@@ -91,12 +91,12 @@ def _movies(requests: list[CachedJellyseerrRequest]) -> list[MovieRow]:
     for request in requests:
         media = _media(request)
         tmdb_id = request.tmdb_id
-        if request.media_type != "movie" or media.get("status") != AVAILABLE:
+        if request.media_type != "movie" or media.get("status") != MEDIA_STATUS_AVAILABLE:
             continue
         title = _title(request)
         if not tmdb_id or tmdb_id < 1 or tmdb_id in rows or title is None:
             continue
-        available_at = _date(media.get("mediaAddedAt"))
+        available_at = _parse_date(media.get("mediaAddedAt"))
         rows[tmdb_id] = MovieRow(
             tmdb_id=tmdb_id,
             title=title,
@@ -128,7 +128,7 @@ def _new_episodes(raw_data: dict[str, Any]) -> dict[tuple[int, int], datetime]:
     first_import: dict[tuple[int, int], datetime] = {}
     for entry in raw_data.get("sonarr_history") or []:
         key = (entry["season"], entry["episode"])
-        at = _date(entry["added_at"])
+        at = _parse_date(entry["added_at"])
         if key[0] < 1 or key[1] < 0:
             continue
         imports[key] += 1

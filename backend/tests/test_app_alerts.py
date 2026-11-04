@@ -30,7 +30,7 @@ async def report(email: str, scheduled: bool = True, failure: SyncFailure | None
         user = User(email=email, hashed_password="fakehash")
         session.add(user)
         await session.commit()
-        await report_sync_end(session, user.id, email, failure, scheduled)
+        await report_sync_end(session, user.id, email, failure, scheduled=scheduled)
 
 
 @pytest.mark.usefixtures("hub_configured")

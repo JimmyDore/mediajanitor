@@ -2,6 +2,7 @@
 PUT /api/media-arrivals/mediajanitor (the Hub's spec: .scratch/media-news/spec.md)."""
 
 import json
+import time
 from typing import Annotated, Any
 
 import httpx
@@ -495,6 +496,31 @@ class TestAfterASync:
         await sync_my_account([PARTIAL_SHOW])
 
         assert episodes_of(sent(route)) == [(600, 1, 2)]
+
+    @respx.mock
+    async def test_imports_and_upgrades_are_read_from_one_cutoff(self) -> None:
+        """Else an upgrade in the gap between the two reads looks new, and is told for good."""
+        mock_hub()
+        mock_sonarr()
+        history = f"{SONARR}/api/v3/history/since"
+        cutoffs: list[str] = []
+
+        def imports(request: httpx.Request) -> Response:
+            cutoffs.append(request.url.params["date"])
+            time.sleep(1.1)  # the date sent is to the second
+            return Response(200, json=[])
+
+        def deletions(request: httpx.Request) -> Response:
+            cutoffs.append(request.url.params["date"])
+            return Response(200, json=[])
+
+        respx.get(history, params={"eventType": "downloadFolderImported"}).mock(side_effect=imports)
+        respx.get(history, params={"eventType": "episodeFileDeleted"}).mock(side_effect=deletions)
+
+        await sync_my_account([PARTIAL_SHOW])
+
+        assert len(cutoffs) == 2
+        assert cutoffs[0] == cutoffs[1]
 
     @pytest.mark.parametrize("failing", ["imports", "deletions"])
     @respx.mock

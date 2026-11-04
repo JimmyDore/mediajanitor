@@ -1,6 +1,6 @@
 """Sonarr service for API interactions and connection validation."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any, TypedDict
 
 import httpx
@@ -270,8 +270,34 @@ async def delete_series_by_tmdb_id(
     return False, "Failed to delete series from Sonarr"
 
 
+async def _fetch_history_since(
+    server_url: str, api_key: str, since: datetime, event_type: str
+) -> list[dict[str, Any]] | None:
+    """Sonarr's history of one event type since `since`, or None on any error."""
+    server_url = server_url.rstrip("/")
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(
+                f"{server_url}/api/v3/history/since",
+                headers={"X-Api-Key": api_key},
+                params={
+                    "date": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "eventType": event_type,
+                    "includeSeries": "true",
+                    "includeEpisode": "true",
+                },
+            )
+            if response.status_code != 200:
+                return None
+            items: list[dict[str, Any]] = response.json()
+            return items
+    except (httpx.RequestError, httpx.TimeoutException, ValueError):
+        return None
+
+
 async def get_sonarr_history_since(
-    server_url: str, api_key: str, days_back: int = 7
+    server_url: str, api_key: str, since: datetime
 ) -> dict[int, list[EpisodeHistoryEntry]]:
     """
     Fetch download history from Sonarr since a specific date.
@@ -282,106 +308,64 @@ async def get_sonarr_history_since(
     Args:
         server_url: Sonarr server URL
         api_key: Sonarr API key
-        days_back: Number of days to look back (default: 7)
+        since: The cutoff, in UTC. Read with get_sonarr_upgrades_since, pass both the same one
 
     Returns:
         Dict mapping TMDB ID to list of EpisodeHistoryEntry dicts
         Returns empty dict on any error (graceful degradation)
     """
-    server_url = server_url.rstrip("/")
+    items = await _fetch_history_since(server_url, api_key, since, "downloadFolderImported")
 
-    # Calculate cutoff date
-    cutoff_date = datetime.now(UTC) - timedelta(days=days_back)
-    date_param = cutoff_date.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Build map: tmdb_id -> list of episode additions
+    result: dict[int, list[EpisodeHistoryEntry]] = {}
 
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(
-                f"{server_url}/api/v3/history/since",
-                headers={"X-Api-Key": api_key},
-                params={
-                    "date": date_param,
-                    "eventType": "downloadFolderImported",
-                    "includeSeries": "true",
-                    "includeEpisode": "true",
-                },
-            )
-            if response.status_code != 200:
-                return {}
+    for item in items or []:
+        tmdb_id = item.get("series", {}).get("tmdbId")
 
-            history_items: list[dict[str, Any]] = response.json()
+        # Skip entries without TMDB ID
+        if tmdb_id is None:
+            continue
 
-            # Build map: tmdb_id -> list of episode additions
-            result: dict[int, list[EpisodeHistoryEntry]] = {}
+        episode_data = item.get("episode", {})
 
-            for item in history_items:
-                series = item.get("series", {})
-                tmdb_id = series.get("tmdbId")
+        entry: EpisodeHistoryEntry = {
+            "season": episode_data.get("seasonNumber", 0),
+            "episode": episode_data.get("episodeNumber", 0),
+            "title": episode_data.get("title", "Unknown"),
+            "added_at": item.get("date", ""),
+        }
 
-                # Skip entries without TMDB ID
-                if tmdb_id is None:
-                    continue
+        result.setdefault(tmdb_id, []).append(entry)
 
-                episode_data = item.get("episode", {})
-
-                entry: EpisodeHistoryEntry = {
-                    "season": episode_data.get("seasonNumber", 0),
-                    "episode": episode_data.get("episodeNumber", 0),
-                    "title": episode_data.get("title", "Unknown"),
-                    "added_at": item.get("date", ""),
-                }
-
-                if tmdb_id not in result:
-                    result[tmdb_id] = []
-
-                result[tmdb_id].append(entry)
-
-            return result
-
-    except (httpx.RequestError, httpx.TimeoutException):
-        return {}
+    return result
 
 
 async def get_sonarr_upgrades_since(
-    server_url: str, api_key: str, days_back: int = 7
+    server_url: str, api_key: str, since: datetime
 ) -> dict[int, list[SonarrUpgrade]] | None:
     """
     Fetch the episode files Sonarr deleted for an upgrade since a specific date.
 
     Sonarr records an upgrade as an import plus an `episodeFileDeleted` with the
     reason `Upgrade`. Returns a map of TMDB ID -> one entry per deletion, or None on
-    any error: not knowing them is not the same as there being none.
+    any error: not knowing them is not the same as there being none. `since` must be
+    the cutoff get_sonarr_history_since read from: an upgrade in a gap between the two
+    would look like a new episode, and be announced for good.
     """
-    server_url = server_url.rstrip("/")
-    cutoff_date = datetime.now(UTC) - timedelta(days=days_back)
-
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.get(
-                f"{server_url}/api/v3/history/since",
-                headers={"X-Api-Key": api_key},
-                params={
-                    "date": cutoff_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "eventType": "episodeFileDeleted",
-                    "includeSeries": "true",
-                    "includeEpisode": "true",
-                },
-            )
-            if response.status_code != 200:
-                return None
-
-            result: dict[int, list[SonarrUpgrade]] = {}
-            for item in response.json():
-                tmdb_id = item.get("series", {}).get("tmdbId")
-                if tmdb_id is None or item.get("data", {}).get("reason") != "Upgrade":
-                    continue
-                episode_data = item.get("episode", {})
-                result.setdefault(tmdb_id, []).append(
-                    SonarrUpgrade(
-                        season=episode_data.get("seasonNumber", 0),
-                        episode=episode_data.get("episodeNumber", 0),
-                    )
-                )
-            return result
-    except (httpx.RequestError, httpx.TimeoutException, ValueError):
+    items = await _fetch_history_since(server_url, api_key, since, "episodeFileDeleted")
+    if items is None:
         return None
+
+    result: dict[int, list[SonarrUpgrade]] = {}
+    for item in items:
+        tmdb_id = item.get("series", {}).get("tmdbId")
+        if tmdb_id is None or item.get("data", {}).get("reason") != "Upgrade":
+            continue
+        episode_data = item.get("episode", {})
+        result.setdefault(tmdb_id, []).append(
+            SonarrUpgrade(
+                season=episode_data.get("seasonNumber", 0),
+                episode=episode_data.get("episodeNumber", 0),
+            )
+        )
+    return result
