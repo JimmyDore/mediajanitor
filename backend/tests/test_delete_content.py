@@ -2301,6 +2301,6 @@ class TestArrMembershipAndJellyfinDelete:
 
         route = respx.delete("https://jf.example.com/Items/abc").mock(return_value=Response(204))
         assert await delete_jellyfin_item("https://jf.example.com/", "key", "abc") is True
-        assert route.calls[0].request.headers["X-Emby-Token"] == "key"
+        assert route.calls[0].request.headers["Authorization"] == 'MediaBrowser Token="key"'
         route.mock(return_value=Response(401))
         assert await delete_jellyfin_item("https://jf.example.com", "key", "abc") is False

@@ -35,7 +35,7 @@ class TestWaitForJellyfinScanCompletion:
             assert result is True
             mock_client.get.assert_called_once_with(
                 "https://jellyfin.example.com/ScheduledTasks",
-                headers={"X-Emby-Token": "test-api-key"},
+                headers={"Authorization": 'MediaBrowser Token="test-api-key"'},
             )
 
     @pytest.mark.asyncio
@@ -204,7 +204,7 @@ class TestWaitForJellyfinScanCompletion:
 
             mock_client.get.assert_called_once_with(
                 "https://jellyfin.example.com/ScheduledTasks",
-                headers={"X-Emby-Token": "test-api-key"},
+                headers={"Authorization": 'MediaBrowser Token="test-api-key"'},
             )
 
     @pytest.mark.asyncio

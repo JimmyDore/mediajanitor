@@ -12,6 +12,15 @@ from app.services.encryption import decrypt_value, encrypt_value
 logger = logging.getLogger(__name__)
 
 
+def jellyfin_auth_headers(api_key: str) -> dict[str, str]:
+    """Headers authenticating a Jellyfin API call with an API key.
+
+    Jellyfin 12 rejects the legacy X-Emby-Token header by default (401, even with a
+    valid key). This form is accepted by both Jellyfin 10.x and 12.
+    """
+    return {"Authorization": f'MediaBrowser Token="{api_key}"'}
+
+
 async def validate_jellyfin_connection(server_url: str, api_key: str) -> bool:
     """
     Validate a Jellyfin connection by making a test API call.
@@ -26,7 +35,7 @@ async def validate_jellyfin_connection(server_url: str, api_key: str) -> bool:
             # Try to get system info - a simple endpoint that requires authentication
             response = await client.get(
                 f"{server_url}/System/Info",
-                headers={"X-Emby-Token": api_key},
+                headers=jellyfin_auth_headers(api_key),
             )
             return response.status_code == 200
     except (httpx.RequestError, httpx.TimeoutException):
@@ -92,7 +101,7 @@ async def get_active_viewers(
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(
                 f"{server_url}/Sessions",
-                headers={"X-Emby-Token": api_key},
+                headers=jellyfin_auth_headers(api_key),
             )
             response.raise_for_status()
             sessions = response.json()
@@ -129,7 +138,7 @@ async def delete_jellyfin_item(server_url: str, api_key: str, item_id: str) -> b
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.delete(
                 f"{server_url}/Items/{item_id}",
-                headers={"X-Emby-Token": api_key},
+                headers=jellyfin_auth_headers(api_key),
             )
     except (httpx.RequestError, httpx.TimeoutException) as e:
         logger.warning(f"Could not delete Jellyfin item {item_id}: {e}")

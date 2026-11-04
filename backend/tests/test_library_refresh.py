@@ -31,7 +31,7 @@ class TestTriggerJellyfinLibraryRefresh:
             assert result is True
             mock_client.post.assert_called_once_with(
                 "https://jellyfin.example.com/Library/Refresh",
-                headers={"X-Emby-Token": "test-api-key"},
+                headers={"Authorization": 'MediaBrowser Token="test-api-key"'},
             )
 
     @pytest.mark.asyncio
@@ -127,7 +127,7 @@ class TestTriggerJellyfinLibraryRefresh:
             # Should call without double slash
             mock_client.post.assert_called_once_with(
                 "https://jellyfin.example.com/Library/Refresh",
-                headers={"X-Emby-Token": "test-api-key"},
+                headers={"Authorization": 'MediaBrowser Token="test-api-key"'},
             )
 
     @pytest.mark.asyncio

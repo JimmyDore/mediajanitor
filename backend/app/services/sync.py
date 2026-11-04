@@ -20,6 +20,7 @@ from app.database import (
 )
 from app.services.app_alerts import SyncFailure, report_sync_end
 from app.services.encryption import decrypt_value
+from app.services.jellyfin import jellyfin_auth_headers
 from app.services.retry import retry_with_backoff
 from app.services.slack import send_slack_message
 from app.services.sonarr import (
@@ -36,7 +37,7 @@ async def trigger_jellyfin_library_refresh(server_url: str, api_key: str) -> boo
     """
     Trigger a Jellyfin library refresh/scan.
 
-    Calls POST {server_url}/Library/Refresh with X-Emby-Token header.
+    Calls POST {server_url}/Library/Refresh.
     Returns True on 204 response, False on failure.
     Failures are logged as warnings (not exceptions) - non-blocking.
 
@@ -53,7 +54,7 @@ async def trigger_jellyfin_library_refresh(server_url: str, api_key: str) -> boo
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
                 f"{server_url}/Library/Refresh",
-                headers={"X-Emby-Token": api_key},
+                headers=jellyfin_auth_headers(api_key),
             )
 
             if response.status_code == 204:
@@ -193,7 +194,7 @@ async def wait_for_jellyfin_scan_completion(
     """
     Wait for Jellyfin library scan to complete by polling the ScheduledTasks endpoint.
 
-    Polls GET {server_url}/ScheduledTasks with X-Emby-Token header every poll_interval_seconds
+    Polls GET {server_url}/ScheduledTasks every poll_interval_seconds
     until the RefreshLibrary task has State == "Idle" or timeout is reached.
 
     IMPORTANT: Finds task by Key="RefreshLibrary", not Name (Name is localized).
@@ -216,7 +217,7 @@ async def wait_for_jellyfin_scan_completion(
             while poll_count < max_polls:
                 response = await client.get(
                     f"{server_url}/ScheduledTasks",
-                    headers={"X-Emby-Token": api_key},
+                    headers=jellyfin_auth_headers(api_key),
                 )
 
                 if response.status_code != 200:
@@ -376,7 +377,7 @@ async def fetch_jellyfin_users(server_url: str, api_key: str) -> list[dict[str, 
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.get(
                 f"{server_url}/Users",
-                headers={"X-Emby-Token": api_key},
+                headers=jellyfin_auth_headers(api_key),
             )
             response.raise_for_status()
             users: list[dict[str, Any]] = response.json()
@@ -470,7 +471,7 @@ async def fetch_user_items(
     async def _fetch() -> list[dict[str, Any]]:
         response = await client.get(
             f"{server_url}/Users/{user_id}/Items",
-            headers={"X-Emby-Token": api_key},
+            headers=jellyfin_auth_headers(api_key),
             params=params,
         )
         response.raise_for_status()
@@ -1241,7 +1242,7 @@ async def fetch_series_seasons(
     async def _fetch() -> list[dict[str, Any]]:
         response = await client.get(
             f"{server_url}/Items",
-            headers={"X-Emby-Token": api_key},
+            headers=jellyfin_auth_headers(api_key),
             params=params,
         )
         response.raise_for_status()
@@ -1286,7 +1287,7 @@ async def fetch_season_episodes(
     async def _fetch() -> list[dict[str, Any]]:
         response = await client.get(
             f"{server_url}/Items",
-            headers={"X-Emby-Token": api_key},
+            headers=jellyfin_auth_headers(api_key),
             params=params,
         )
         response.raise_for_status()
@@ -1335,7 +1336,7 @@ async def fetch_series_episodes(
     async def _fetch() -> list[dict[str, Any]]:
         response = await client.get(
             f"{server_url}/Items",
-            headers={"X-Emby-Token": api_key},
+            headers=jellyfin_auth_headers(api_key),
             params=params,
         )
         response.raise_for_status()

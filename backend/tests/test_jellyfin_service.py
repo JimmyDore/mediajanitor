@@ -65,7 +65,7 @@ class TestValidateJellyfinConnection:
 
     @pytest.mark.asyncio
     async def test_sends_api_key_header(self) -> None:
-        """Should send X-Emby-Token header with request."""
+        """Should send the API key in the Authorization header."""
         with patch("app.services.jellyfin.httpx.AsyncClient") as mock_client_class:
             mock_client = AsyncMock()
             mock_client_class.return_value.__aenter__.return_value = mock_client
@@ -80,7 +80,7 @@ class TestValidateJellyfinConnection:
 
             call_args = mock_client.get.call_args
             headers = call_args[1].get("headers", {})
-            assert headers.get("X-Emby-Token") == "my-secret-api-key"
+            assert headers.get("Authorization") == 'MediaBrowser Token="my-secret-api-key"'
 
     @pytest.mark.asyncio
     async def test_normalizes_trailing_slash(self) -> None:

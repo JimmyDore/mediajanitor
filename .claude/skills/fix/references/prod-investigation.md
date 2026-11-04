@@ -128,7 +128,7 @@ jf_key = decrypt_value(s.jellyfin_api_key_encrypted)
 # Get item by ID
 r = await client.get(
     f'{jf_url}/Items/{jellyfin_id}',
-    headers={'X-Emby-Token': jf_key}
+    headers={'Authorization': f'MediaBrowser Token="{jf_key}"'}
 )
 ```
 
