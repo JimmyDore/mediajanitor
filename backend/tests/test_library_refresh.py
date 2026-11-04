@@ -1,11 +1,19 @@
 """Tests for Jellyfin library refresh functionality (US-64.1)."""
 
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 
 from app.services.sync import trigger_jellyfin_library_refresh
+
+
+@pytest.fixture(autouse=True)
+def idle_jellyfin() -> Iterator[None]:
+    """These tests are about the refresh call: no scan is under way."""
+    with patch("app.services.sync.jellyfin_scan_may_be_running", AsyncMock(return_value=False)):
+        yield
 
 
 class TestTriggerJellyfinLibraryRefresh:

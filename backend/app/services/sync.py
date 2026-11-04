@@ -33,12 +33,40 @@ from app.services.ultra import fetch_ultra_stats, get_decrypted_ultra_api_key
 logger = logging.getLogger(__name__)
 
 
+class JellyfinUnavailableError(Exception):
+    """No Jellyfin user's items could be fetched: not the same as an empty library."""
+
+
+async def jellyfin_scan_may_be_running(server_url: str, api_key: str) -> bool:
+    """Whether a library scan is under way, or its state can't be read.
+
+    Finds the task by Key="RefreshLibrary", not Name (Name is localized).
+    """
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(
+                f"{server_url.rstrip('/')}/ScheduledTasks",
+                headers=jellyfin_auth_headers(api_key),
+            )
+    except (httpx.RequestError, httpx.TimeoutException) as e:
+        logger.warning(f"Failed to read Jellyfin scan state: {e}")
+        return True
+    if response.status_code != 200:
+        logger.warning(f"Failed to read Jellyfin scan state: status={response.status_code}")
+        return True
+    for task in response.json():
+        if task.get("Key") == "RefreshLibrary":
+            return bool(task.get("State") != "Idle")
+    return False
+
+
 async def trigger_jellyfin_library_refresh(server_url: str, api_key: str) -> bool:
     """
-    Trigger a Jellyfin library refresh/scan.
+    Trigger a Jellyfin library refresh/scan, unless one may be running.
 
-    Calls POST {server_url}/Library/Refresh.
-    Returns True on 204 response, False on failure.
+    Calls POST {server_url}/Library/Refresh, which cancels a running scan on Jellyfin 12:
+    a scan under way, or one whose state can't be read, is left alone.
+    Returns True on 204 response or when a scan is left alone, False on failure.
     Failures are logged as warnings (not exceptions) - non-blocking.
 
     Args:
@@ -49,6 +77,10 @@ async def trigger_jellyfin_library_refresh(server_url: str, api_key: str) -> boo
         True if refresh was triggered successfully, False otherwise
     """
     server_url = server_url.rstrip("/")
+
+    if await jellyfin_scan_may_be_running(server_url, api_key):
+        logger.info("Jellyfin library scan may be running, not starting another")
+        return True
 
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -618,6 +650,7 @@ async def fetch_jellyfin_media_with_progress(
 
         # Dictionary to store items by ID with watch data from all users
         items_dict: dict[str, dict[str, Any]] = {}
+        failed_users = 0
 
         async with httpx.AsyncClient(timeout=60.0) as client:
             # Process users sequentially to update progress (with some parallelism)
@@ -658,6 +691,7 @@ async def fetch_jellyfin_media_with_progress(
                     if isinstance(result, Exception):
                         user_name = user.get("Name", "Unknown")
                         logger.warning(f"Failed to fetch items for {user_name}: {result}")
+                        failed_users += 1
                         continue
 
                     user_items = cast(list[dict[str, Any]], result)
@@ -681,6 +715,10 @@ async def fetch_jellyfin_media_with_progress(
                         user_data = item.get("UserData", {})
                         if user_data.get("PlayCount", 0) > 0 or user_data.get("Played", False):
                             items_dict[item_id]["user_data_list"].append(user_data)
+
+        if failed_users == total_users:
+            # Caching this empty result would wipe the library
+            raise JellyfinUnavailableError(f"No items fetched for any of {total_users} users")
 
         # Convert back to list with aggregated UserData
         result_items: list[dict[str, Any]] = []
