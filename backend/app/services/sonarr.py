@@ -20,6 +20,13 @@ class EpisodeHistoryEntry(TypedDict):
     added_at: str
 
 
+class SonarrUpgrade(TypedDict):
+    """An episode whose file Sonarr deleted to replace it with a better one."""
+
+    season: int
+    episode: int
+
+
 async def validate_sonarr_connection(server_url: str, api_key: str) -> bool:
     """
     Validate a Sonarr connection by making a test API call.
@@ -333,3 +340,48 @@ async def get_sonarr_history_since(
 
     except (httpx.RequestError, httpx.TimeoutException):
         return {}
+
+
+async def get_sonarr_upgrades_since(
+    server_url: str, api_key: str, days_back: int = 7
+) -> dict[int, list[SonarrUpgrade]] | None:
+    """
+    Fetch the episode files Sonarr deleted for an upgrade since a specific date.
+
+    Sonarr records an upgrade as an import plus an `episodeFileDeleted` with the
+    reason `Upgrade`. Returns a map of TMDB ID -> one entry per deletion, or None on
+    any error: not knowing them is not the same as there being none.
+    """
+    server_url = server_url.rstrip("/")
+    cutoff_date = datetime.now(UTC) - timedelta(days=days_back)
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(
+                f"{server_url}/api/v3/history/since",
+                headers={"X-Api-Key": api_key},
+                params={
+                    "date": cutoff_date.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "eventType": "episodeFileDeleted",
+                    "includeSeries": "true",
+                    "includeEpisode": "true",
+                },
+            )
+            if response.status_code != 200:
+                return None
+
+            result: dict[int, list[SonarrUpgrade]] = {}
+            for item in response.json():
+                tmdb_id = item.get("series", {}).get("tmdbId")
+                if tmdb_id is None or item.get("data", {}).get("reason") != "Upgrade":
+                    continue
+                episode_data = item.get("episode", {})
+                result.setdefault(tmdb_id, []).append(
+                    SonarrUpgrade(
+                        season=episode_data.get("seasonNumber", 0),
+                        episode=episode_data.get("episodeNumber", 0),
+                    )
+                )
+            return result
+    except (httpx.RequestError, httpx.TimeoutException, ValueError):
+        return None

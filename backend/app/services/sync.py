@@ -24,9 +24,11 @@ from app.services.jellyfin import jellyfin_auth_headers
 from app.services.retry import retry_with_backoff
 from app.services.slack import send_slack_message
 from app.services.sonarr import (
+    SonarrUpgrade,
     get_decrypted_sonarr_api_key,
     get_sonarr_complete_seasons,
     get_sonarr_history_since,
+    get_sonarr_upgrades_since,
 )
 from app.services.ultra import fetch_ultra_stats, get_decrypted_ultra_api_key
 
@@ -988,6 +990,14 @@ async def fetch_jellyseerr_requests(server_url: str, api_key: str) -> list[dict[
                         media["title_fr"] = details_fr.get("title")
                     else:  # tv
                         media["name_fr"] = details_fr.get("name")
+                        # Not in media["seasons"]: that list is Jellyseerr's own, with its statuses
+                        media["season_episode_counts"] = {
+                            season["seasonNumber"]: season["episodeCount"]
+                            for season in details_fr.get("seasons") or []
+                            if season.get("seasonNumber") is not None
+                            and season.get("episodeCount") is not None
+                        }
+                    media["genres"] = details_fr.get("genres")
 
                 # Fetch episode details for partially available (status 4) TV shows
                 if media_type == "tv" and media.get("status") == 4:
@@ -1684,6 +1694,7 @@ async def cache_jellyseerr_requests(
     requests: list[dict[str, Any]],
     sonarr_history: dict[int, list[dict[str, Any]]] | None = None,
     sonarr_complete_seasons: dict[int, list[int]] | None = None,
+    sonarr_upgrades: dict[int, list[SonarrUpgrade]] | None = None,
 ) -> int:
     """Cache Jellyseerr requests in database, replacing old data.
 
@@ -1697,6 +1708,9 @@ async def cache_jellyseerr_requests(
             If provided, TV show requests will have sonarr_history added to raw_data.
         sonarr_complete_seasons: Optional dict mapping TMDB ID to the seasons Sonarr
             has every episode of. Stored in raw_data for TV requests.
+        sonarr_upgrades: Optional dict mapping TMDB ID to the episodes Sonarr deleted
+            for an upgrade. None means unknown: TV requests then hold no such key,
+            where a show without any upgrade holds an empty list.
     """
     # Delete existing cached requests for this user
     await db.execute(
@@ -1734,6 +1748,9 @@ async def cache_jellyseerr_requests(
             and tmdb_id in sonarr_complete_seasons
         ):
             raw_data["sonarr_complete_seasons"] = sonarr_complete_seasons[tmdb_id]
+
+        if sonarr_upgrades is not None and media_type == "tv" and tmdb_id:
+            raw_data["sonarr_upgrades"] = sonarr_upgrades.get(tmdb_id, [])
 
         cached_request = CachedJellyseerrRequest(
             user_id=user_id,
@@ -2098,6 +2115,7 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
             # This provides episode-level download dates for "Recently Available"
             sonarr_history: dict[int, list[dict[str, Any]]] | None = None
             sonarr_complete_seasons: dict[int, list[int]] | None = None
+            sonarr_upgrades: dict[int, list[SonarrUpgrade]] | None = None
             if settings.sonarr_server_url and settings.sonarr_api_key_encrypted:
                 try:
                     sonarr_api_key = get_decrypted_sonarr_api_key(settings)
@@ -2118,6 +2136,10 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
                         sonarr_complete_seasons = await get_sonarr_complete_seasons(
                             settings.sonarr_server_url, sonarr_api_key
                         )
+                        # What tells a new episode from an upgrade in the Media news report
+                        sonarr_upgrades = await get_sonarr_upgrades_since(
+                            settings.sonarr_server_url, sonarr_api_key, days_back
+                        )
                 except Exception as e:
                     # Sonarr history failure is not critical - continue without it
                     logger.warning(f"Failed to fetch Sonarr history for user {user_id}: {e}")
@@ -2128,6 +2150,7 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
                 requests_data,
                 sonarr_history=sonarr_history,
                 sonarr_complete_seasons=sonarr_complete_seasons,
+                sonarr_upgrades=sonarr_upgrades,
             )
             logger.info(f"Cached {requests_count} Jellyseerr requests for user {user_id}")
 

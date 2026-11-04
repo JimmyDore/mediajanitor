@@ -44,6 +44,17 @@ async def send_app_alerts(
     return await _send("PUT", url, token, snapshot)
 
 
+async def send_media_arrivals(
+    base_url: str, app: str, token: str, report: Mapping[str, object]
+) -> bool:
+    """Send an app's Media news report: PUT /api/media-arrivals/{app}.
+
+    Returns True when the Hub accepted it, False otherwise. Never raises.
+    """
+    url = f"{base_url.rstrip('/')}/api/media-arrivals/{app}"
+    return await _send("PUT", url, token, report)
+
+
 async def send_ping(base_url: str, task: str, token: str) -> bool:
     """Ping a Hub Task as succeeded: POST /api/ping/{task}, no body.
 

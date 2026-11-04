@@ -21,7 +21,8 @@ from app.services.content_queries import (
     get_content_summary,
     get_unavailable_requests,
 )
-from app.services.hub import send_app_alerts, send_ping
+from app.services.hub import send_app_alerts, send_media_arrivals, send_ping
+from app.services.media_news import build_report
 
 logger = logging.getLogger(__name__)
 
@@ -143,8 +144,8 @@ async def report_sync_end(
     failure: SyncFailure | None = None,
     scheduled: bool = False,
 ) -> None:
-    """Report the end of a user's sync to the Hub: the App alerts snapshot, then,
-    for a scheduled sync, the ping of the Hub's `mediajanitor-sync` Task.
+    """Report the end of a user's sync to the Hub: the App alerts snapshot, the Media
+    news report, then, for a scheduled sync, the ping of the Hub's `mediajanitor-sync` Task.
 
     Called once per sync that reached the sync proper. Only for the account
     matching HUB_ALERT_USER_EMAIL, and each part only when its token is set.
@@ -153,6 +154,7 @@ async def report_sync_end(
     depend on the Hub.
     """
     await _send_snapshot(db, user_id, user_email, failure)
+    await _send_media_report(db, user_id, user_email)
     if scheduled:
         await _ping_nightly_sync(user_email)
 
@@ -170,6 +172,19 @@ async def _send_snapshot(
         )
     except Exception as e:
         logger.warning(f"Failed to report sync of user {user_id} to the Hub: {e!r}")
+
+
+async def _send_media_report(db: AsyncSession, user_id: int, user_email: str) -> None:
+    try:
+        settings = _hub_settings_for(user_email)
+        if settings is None or not settings.hub_app_alert_token:
+            return
+        report = await build_report(db, user_id)
+        await send_media_arrivals(
+            settings.hub_base_url, APP_SLUG, settings.hub_app_alert_token, report
+        )
+    except Exception as e:
+        logger.warning(f"Failed to send the Media news report of user {user_id}: {e!r}")
 
 
 async def _ping_nightly_sync(user_email: str) -> None:
