@@ -166,7 +166,7 @@ HUB_FRONTEND = "https://mj.example.test"
 
 @pytest.fixture
 def hub_configured(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
-    """Every Hub setting set, reporting for HUB_USER_EMAIL; Slack sync failures off."""
+    """Every Hub setting set, reporting for HUB_USER_EMAIL."""
     from app.config import get_settings
 
     monkeypatch.setenv("HUB_BASE_URL", HUB)
@@ -174,7 +174,6 @@ def hub_configured(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, Non
     monkeypatch.setenv("HUB_PING_TOKEN", HUB_PING_TOKEN)
     monkeypatch.setenv("HUB_ALERT_USER_EMAIL", HUB_USER_EMAIL)
     monkeypatch.setenv("FRONTEND_URL", HUB_FRONTEND)
-    monkeypatch.setenv("SLACK_WEBHOOK_SYNC_FAILURES", "")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()

@@ -2,8 +2,7 @@
 
 Tests for:
 - get_configured_user_ids() database query
-- send_sync_failure_notification_for_celery() error handling path
-- sync_user() exception handling and notification
+- sync_user() exception handling
 - what the sync tasks report to the Hub (App alerts, nightly ping)
 """
 
@@ -16,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import respx
+from httpx import Response
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -188,126 +188,6 @@ class TestGetConfiguredUserIds:
             assert len(user_ids) == 0
 
 
-class TestSendSyncFailureNotificationForCeleryLogic:
-    """Tests for send_sync_failure_notification_for_celery internal logic."""
-
-    @pytest.mark.asyncio
-    async def test_notification_called_with_user_email(self) -> None:
-        """Should call async notification function with correct user email."""
-        from app.tasks import _get_user_email
-
-        async with TestingAsyncSessionLocal() as session:
-            user = User(
-                email="notification_test@example.com",
-                hashed_password="fakehash",
-            )
-            session.add(user)
-            await session.commit()
-            user_id = user.id
-
-        # Test the _get_user_email helper directly
-        with patch("app.tasks.async_session_maker") as mock_session_maker:
-            async with TestingAsyncSessionLocal() as test_session:
-                mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=test_session)
-                mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
-
-                email = await _get_user_email(user_id)
-                assert email == "notification_test@example.com"
-
-    @pytest.mark.asyncio
-    async def test_fallback_email_when_user_not_found(self) -> None:
-        """The fallback logic uses user_X when email not found."""
-        # This tests the logic in the notification function:
-        # if not user_email: user_email = f"user_{user_id}"
-        user_email = None
-        user_id = 999
-
-        if not user_email:
-            user_email = f"user_{user_id}"
-
-        assert user_email == "user_999"
-
-    @pytest.mark.asyncio
-    async def test_get_user_email_returns_none_for_nonexistent_user(self) -> None:
-        """Should return None when user doesn't exist."""
-        from app.tasks import _get_user_email
-
-        with patch("app.tasks.async_session_maker") as mock_session_maker:
-            async with TestingAsyncSessionLocal() as test_session:
-                mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=test_session)
-                mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
-
-                email = await _get_user_email(99999)
-                assert email is None
-
-    def test_notification_wrapper_logs_warning_on_exception(self) -> None:
-        """Should log warning but not raise when notification fails."""
-        from app.tasks import send_sync_failure_notification_for_celery
-
-        # Use a real event loop but mock the internal async functions
-        with (
-            patch("app.tasks._get_user_email", new_callable=AsyncMock) as mock_get_email,
-            patch("app.tasks.send_sync_failure_notification", new_callable=AsyncMock) as mock_send,
-        ):
-            mock_get_email.return_value = "test@example.com"
-            mock_send.side_effect = Exception("Slack API error")
-
-            with patch("app.tasks.logger") as mock_logger:
-                # Should not raise
-                send_sync_failure_notification_for_celery(
-                    user_id=123,
-                    error_message="Test error",
-                )
-
-                # Should log warning
-                mock_logger.warning.assert_called_once()
-                warning_message = mock_logger.warning.call_args[0][0]
-                assert "Failed to send sync failure notification" in warning_message
-                assert "123" in warning_message
-
-    def test_notification_wrapper_sends_with_correct_params(self) -> None:
-        """Should call send_sync_failure_notification with correct parameters."""
-        from app.tasks import send_sync_failure_notification_for_celery
-
-        with (
-            patch("app.tasks._get_user_email", new_callable=AsyncMock) as mock_get_email,
-            patch("app.tasks.send_sync_failure_notification", new_callable=AsyncMock) as mock_send,
-        ):
-            mock_get_email.return_value = "user@example.com"
-            mock_send.return_value = None
-
-            send_sync_failure_notification_for_celery(
-                user_id=456,
-                error_message="Connection timeout",
-            )
-
-            mock_send.assert_called_once_with(
-                user_email="user@example.com",
-                service="Scheduled Sync",
-                error_message="Connection timeout",
-            )
-
-    def test_notification_wrapper_uses_fallback_email(self) -> None:
-        """Should use fallback email when user not found."""
-        from app.tasks import send_sync_failure_notification_for_celery
-
-        with (
-            patch("app.tasks._get_user_email", new_callable=AsyncMock) as mock_get_email,
-            patch("app.tasks.send_sync_failure_notification", new_callable=AsyncMock) as mock_send,
-        ):
-            mock_get_email.return_value = None  # User not found
-            mock_send.return_value = None
-
-            send_sync_failure_notification_for_celery(
-                user_id=999,
-                error_message="Test error",
-            )
-
-            mock_send.assert_called_once()
-            call_kwargs = mock_send.call_args[1]
-            assert call_kwargs["user_email"] == "user_999"
-
-
 class TestSyncUserTaskLogic:
     """Tests for sync_user task exception handling logic."""
 
@@ -356,10 +236,7 @@ class TestSyncUserTaskLogic:
         """Should return failed status dict when sync raises exception."""
         from app.tasks import sync_user
 
-        with (
-            patch("app.tasks._run_sync_for_user", new_callable=AsyncMock) as mock_run_sync,
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
-        ):
+        with patch("app.tasks._run_sync_for_user", new_callable=AsyncMock) as mock_run_sync:
             mock_run_sync.side_effect = ValueError("Jellyfin connection failed")
 
             result = sync_user(456)
@@ -368,30 +245,12 @@ class TestSyncUserTaskLogic:
             assert "Jellyfin connection failed" in result["error"]
             assert result["user_id"] == 456
 
-    def test_sync_user_failure_sends_notification(self) -> None:
-        """Should send failure notification when sync fails."""
-        from app.tasks import sync_user
-
-        with (
-            patch("app.tasks._run_sync_for_user", new_callable=AsyncMock) as mock_run_sync,
-            patch("app.tasks.send_sync_failure_notification_for_celery") as mock_send_notification,
-        ):
-            mock_run_sync.side_effect = RuntimeError("API timeout")
-
-            sync_user(789)
-
-            mock_send_notification.assert_called_once_with(
-                user_id=789,
-                error_message="API timeout",
-            )
-
     def test_sync_user_failure_logs_error(self) -> None:
         """Should log error when sync fails."""
         from app.tasks import sync_user
 
         with (
             patch("app.tasks._run_sync_for_user", new_callable=AsyncMock) as mock_run_sync,
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
             patch("app.tasks.logger") as mock_logger,
         ):
             mock_run_sync.side_effect = Exception("Connection refused")
@@ -424,43 +283,6 @@ class TestSyncUserTaskLogic:
             assert "Starting sync for user 123" in info_calls[0][0][0]
             # Second call: "Sync completed for user X"
             assert "Sync completed for user 123" in info_calls[1][0][0]
-
-
-class TestGetUserEmail:
-    """Tests for _get_user_email helper function."""
-
-    @pytest.mark.asyncio
-    async def test_returns_user_email_when_user_exists(self) -> None:
-        """Should return user's email when user exists."""
-        async with TestingAsyncSessionLocal() as session:
-            user = User(
-                email="test_email@example.com",
-                hashed_password="fakehash",
-            )
-            session.add(user)
-            await session.commit()
-            user_id = user.id
-
-        # Test the helper directly by querying
-        async with TestingAsyncSessionLocal() as test_session:
-            from sqlalchemy import select
-
-            result = await test_session.execute(select(User).where(User.id == user_id))
-            found_user = result.scalar_one_or_none()
-
-            assert found_user is not None
-            assert found_user.email == "test_email@example.com"
-
-    @pytest.mark.asyncio
-    async def test_returns_none_when_user_not_found(self) -> None:
-        """Should return None when user doesn't exist."""
-        async with TestingAsyncSessionLocal() as test_session:
-            from sqlalchemy import select
-
-            result = await test_session.execute(select(User).where(User.id == 99999))
-            found_user = result.scalar_one_or_none()
-
-            assert found_user is None
 
 
 class TestSyncAllUsersTask:
@@ -650,10 +472,7 @@ class TestSyncUserReportsToHub:
         (user_id,) = await create_worker_users(worker_engine, HUB_USER_EMAIL)
         await asyncio.to_thread(sync_user, user_id)  # fills the cache
 
-        with (
-            patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")),
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
-        ):
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
             result = await asyncio.to_thread(sync_user, user_id)
 
         assert result["status"] == "failed"
@@ -671,15 +490,71 @@ class TestSyncUserReportsToHub:
         alerts, ping = mock_hub()
         (user_id,) = await create_worker_users(worker_engine, "someone-else@example.com")
 
-        with (
-            patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")),
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
-        ):
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
             result = await asyncio.to_thread(sync_user, user_id, scheduled=True)
 
         assert result["status"] == "failed"
         assert alerts.call_count == 0
         assert ping.call_count == 0
+
+    @respx.mock
+    async def test_another_account_that_raises_pushes_once_and_is_recorded_as_failed(
+        self, worker_engine: AsyncEngine
+    ) -> None:
+        from app.tasks import sync_user
+
+        mock_hub_jellyfin(CLEAN_LIBRARY)
+        alerts, _ = mock_hub()
+        me, other_id = await create_worker_users(
+            worker_engine, HUB_USER_EMAIL, "someone-else@example.com"
+        )
+
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
+            result = await asyncio.to_thread(sync_user, other_id)
+
+        assert result["status"] == "failed"
+        first = sent_snapshot(alerts)
+        assert first["push"] is True
+        [alert] = first["alerts"]
+        assert alert["key"] == f"sync-failed-user-{other_id}"
+        assert alert["context"] == "Sync: worker exploded"
+
+        # the alert stays in the following lists, and raising again no longer pushes
+        await asyncio.to_thread(sync_user, me)
+        kept = json.loads(alerts.calls.last.request.content)
+        assert [a["key"] for a in kept["alerts"]] == [f"sync-failed-user-{other_id}"]
+        assert kept["alerts"][0]["context"] == "Sync: worker exploded"
+
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
+            await asyncio.to_thread(sync_user, other_id)
+        again = json.loads(alerts.calls.last.request.content)
+        assert again["push"] is False
+        assert [a["key"] for a in again["alerts"]] == [f"sync-failed-user-{other_id}"]
+
+    @respx.mock
+    async def test_a_reporting_account_that_raises_is_recorded_as_failed_too(
+        self, worker_engine: AsyncEngine
+    ) -> None:
+        from app.tasks import sync_user
+
+        mock_hub_jellyfin(CLEAN_LIBRARY)
+        alerts, _ = mock_hub()
+        me, other_id = await create_worker_users(
+            worker_engine, HUB_USER_EMAIL, "someone-else@example.com"
+        )
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
+            await asyncio.to_thread(sync_user, me)
+
+        # another account's failure now carries my stored failure in the same list
+        respx.get(f"{HUB_JELLYFIN}/Users").mock(return_value=Response(401, json={"error": "no"}))
+        await asyncio.to_thread(sync_user, other_id)
+
+        snapshot = json.loads(alerts.calls.last.request.content)
+        assert [a["key"] for a in snapshot["alerts"]] == [
+            "sync-failed",
+            f"sync-failed-user-{other_id}",
+        ]
+        assert snapshot["alerts"][0]["context"] == "Sync: worker exploded"
 
     @respx.mock
     async def test_nightly_fan_out_pings_once(self, worker_engine: AsyncEngine) -> None:
@@ -716,10 +591,7 @@ class TestSyncUserReportsToHub:
         _, ping = mock_hub()
         (user_id,) = await create_worker_users(worker_engine, HUB_USER_EMAIL)
 
-        with (
-            patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")),
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
-        ):
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
             result = await asyncio.to_thread(sync_user, user_id, scheduled=True)
 
         assert result["status"] == "failed"
@@ -734,10 +606,7 @@ class TestSyncUserReportsToHub:
         _, ping = mock_hub()
         (user_id,) = await create_worker_users(worker_engine, HUB_USER_EMAIL)
 
-        with (
-            patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")),
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
-        ):
+        with patch("app.tasks.run_user_sync", side_effect=RuntimeError("worker exploded")):
             result = await asyncio.to_thread(sync_user, user_id)
 
         assert result["status"] == "failed"
@@ -763,7 +632,6 @@ class TestSyncUserReportsToHub:
 
         with (
             patch("app.tasks.async_session_maker", session_lost_on_close),
-            patch("app.tasks.send_sync_failure_notification_for_celery"),
         ):
             result = await asyncio.to_thread(sync_user, user_id, scheduled=True)
 

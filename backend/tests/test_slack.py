@@ -192,14 +192,8 @@ class TestSlackConfig:
         settings = Settings()
         assert settings.slack_webhook_new_users == ""
 
-    def test_slack_webhook_sync_failures_defaults_to_empty(self) -> None:
-        """Test that slack_webhook_sync_failures defaults to empty string."""
-        settings = Settings()
-        assert settings.slack_webhook_sync_failures == ""
-
     def test_webhooks_are_optional(self) -> None:
         """Test that webhooks being empty is valid - they're optional."""
         settings = Settings()
         # Empty string is falsy, so we can use it to check if configured
         assert not settings.slack_webhook_new_users
-        assert not settings.slack_webhook_sync_failures

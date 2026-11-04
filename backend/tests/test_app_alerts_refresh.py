@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from httpx import Response
 
 from app.config import get_settings
-from app.database import CachedMediaItem, SyncStatus
+from app.database import CachedMediaItem, SyncStatus, User, UserSettings
 from tests.conftest import HUB_ALERTS_URL, HUB_USER_EMAIL, TestingAsyncSessionLocal
 
 PASSWORD = "SecurePassword123!"
@@ -190,6 +190,44 @@ class TestRefreshKeepsSyncFailed:
         whitelist(client, headers)
 
         assert keys(sent(hub)) == []
+
+
+@pytest.mark.usefixtures("hub_configured")
+class TestRefreshKeepsOtherAccountsFailures:
+    @respx.mock
+    async def test_a_refresh_keeps_another_accounts_failure_without_a_push(
+        self, client: TestClient
+    ) -> None:
+        headers, user_id = login(client)
+        await add_old_movie(user_id)
+        async with TestingAsyncSessionLocal() as session:
+            other = User(email="someone-else@example.com", hashed_password="fakehash")
+            session.add(other)
+            await session.flush()
+            other_id = other.id
+            session.add(
+                UserSettings(
+                    user_id=other_id,
+                    jellyfin_server_url="http://jellyfin.local",
+                    jellyfin_api_key_encrypted="encrypted-key",
+                )
+            )
+            session.add(
+                SyncStatus(
+                    user_id=other_id,
+                    last_sync_status="failed",
+                    last_sync_error="Jellyfin sync failed: 401",
+                )
+            )
+            await session.commit()
+        hub = respx.put(HUB_ALERTS_URL).mock(return_value=Response(200))
+
+        whitelist(client, headers)
+
+        snapshot = sent(hub)
+        assert snapshot["push"] is False
+        assert keys(snapshot) == [f"sync-failed-user-{other_id}"]
+        assert snapshot["alerts"][0]["context"] == "Jellyfin: 401"
 
 
 @pytest.mark.usefixtures("hub_configured")

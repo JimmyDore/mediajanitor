@@ -49,7 +49,6 @@ class Settings(BaseSettings):
 
     # Slack Notifications (optional)
     slack_webhook_new_users: str = ""
-    slack_webhook_sync_failures: str = ""
 
     # Hub App alerts (optional): off unless all three are set
     hub_base_url: str = ""
