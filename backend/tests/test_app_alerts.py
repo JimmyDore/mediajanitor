@@ -63,7 +63,7 @@ class TestReportSyncEnd:
         assert ping.call_count == 1
 
     @respx.mock
-    async def test_another_account_sends_nothing(self) -> None:
+    async def test_another_account_without_a_reporting_account_sends_nothing(self) -> None:
         alerts, ping = mock_hub()
 
         await report("someone-else@example.com", failure=SyncFailure("Jellyfin", "down"))

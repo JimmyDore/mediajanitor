@@ -1235,7 +1235,7 @@ class TestHubSnapshotAfterSync:
         assert sent_snapshot(alerts) == {
             "name": "Media Janitor",
             "url": f"{HUB_FRONTEND}/",
-            "push": True,
+            "push": False,
             "alerts": [],
         }
 

@@ -9,7 +9,6 @@ import httpx
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
 from app.database import (
     CachedJellyseerrRequest,
     CachedMediaItem,
@@ -18,11 +17,10 @@ from app.database import (
     UserNickname,
     UserSettings,
 )
-from app.services.app_alerts import SyncFailure, report_sync_end
+from app.services.app_alerts import SyncFailure, last_sync_failed, report_sync_end
 from app.services.encryption import decrypt_value
 from app.services.jellyfin import jellyfin_auth_headers
 from app.services.retry import retry_with_backoff
-from app.services.slack import send_slack_message
 from app.services.sonarr import (
     get_decrypted_sonarr_api_key,
     get_sonarr_complete_seasons,
@@ -259,66 +257,6 @@ async def wait_for_jellyfin_scan_completion(
     except (httpx.RequestError, httpx.TimeoutException) as e:
         logger.warning(f"Failed to check Jellyfin scan status: {e}")
         return False
-
-
-async def send_sync_failure_notification(
-    user_email: str,
-    service: str,
-    error_message: str,
-) -> None:
-    """
-    Send a Slack notification about a sync failure.
-
-    This is a fire-and-forget function - it logs errors but never raises.
-
-    Args:
-        user_email: Email of the user whose sync failed
-        service: Name of the service that failed (e.g., "Jellyfin", "Jellyseerr")
-        error_message: The error message describing the failure
-    """
-    settings = get_settings()
-    webhook_url = settings.slack_webhook_sync_failures
-
-    if not webhook_url:
-        # Webhook not configured, silently skip
-        return
-
-    failure_time = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-
-    # Create message in Slack Block Kit format
-    message = {
-        "blocks": [
-            {
-                "type": "header",
-                "text": {
-                    "type": "plain_text",
-                    "text": f"⚠️ {service} Sync Failed",
-                    "emoji": True,
-                },
-            },
-            {
-                "type": "section",
-                "fields": [
-                    {"type": "mrkdwn", "text": f"*User:*\n{user_email}"},
-                    {"type": "mrkdwn", "text": f"*Service:*\n{service}"},
-                ],
-            },
-            {
-                "type": "section",
-                "fields": [
-                    {"type": "mrkdwn", "text": f"*Time:*\n{failure_time}"},
-                    {"type": "mrkdwn", "text": f"*Error:*\n```{error_message[:200]}```"},
-                ],
-            },
-        ],
-        "text": f"Sync failed for {user_email}: {service} - {error_message}",  # Fallback text
-    }
-
-    try:
-        await send_slack_message(webhook_url, message)
-    except Exception as e:
-        # Log but don't raise - this is fire-and-forget
-        logger.warning(f"Failed to send sync failure notification for {user_email}: {e}")
 
 
 class AggregatedWatchData(TypedDict):
@@ -1939,7 +1877,6 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
     and caches it in the database.
 
     Updates progress in sync_status table for frontend polling.
-    Sends Slack notifications on sync failures.
     """
     # Get user settings
     result = await db.execute(select(UserSettings).where(UserSettings.user_id == user_id))
@@ -1953,10 +1890,13 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
             "requests_synced": 0,
         }
 
-    # Get user email for notifications
+    # Get user email for the Hub report
     user_result = await db.execute(select(User).where(User.id == user_id))
     user = user_result.scalar_one_or_none()
     user_email = user.email if user else f"user_{user_id}"
+
+    # Read before this sync overwrites the stored status
+    was_failing = await last_sync_failed(db, user_id)
 
     # Determine total steps:
     # 1. refreshing_libraries (always)
@@ -2059,16 +1999,9 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
         await update_sync_status(
             db, user_id, "failed", error=error_message, media_count=0, requests_count=0
         )
-        # Send sync failure notification (fire-and-forget)
-        try:
-            await send_sync_failure_notification(
-                user_email=user_email,
-                service="Jellyfin",
-                error_message=str(e),
-            )
-        except Exception:
-            pass  # Don't let notification failure affect sync error handling
-        await report_sync_end(db, user_id, user_email, SyncFailure("Jellyfin", str(e)), scheduled)
+        await report_sync_end(
+            db, user_id, user_email, SyncFailure("Jellyfin", str(e)), scheduled, was_failing
+        )
         return {
             "status": "failed",
             "error": error_message,
@@ -2136,15 +2069,6 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
         error_message = f"Jellyseerr sync failed: {str(e)}"
         failure = SyncFailure("Jellyseerr", str(e))
         logger.warning(error_message)
-        # Send sync failure notification (fire-and-forget)
-        try:
-            await send_sync_failure_notification(
-                user_email=user_email,
-                service="Jellyseerr",
-                error_message=str(e),
-            )
-        except Exception:
-            pass  # Don't let notification failure affect sync error handling
 
     # Fetch Ultra.cc stats (if configured) - non-blocking
     try:
@@ -2183,7 +2107,7 @@ async def run_user_sync(db: AsyncSession, user_id: int, scheduled: bool = False)
         requests_count=requests_count,
     )
 
-    await report_sync_end(db, user_id, user_email, failure, scheduled)
+    await report_sync_end(db, user_id, user_email, failure, scheduled, was_failing)
 
     return {
         "status": final_status,
