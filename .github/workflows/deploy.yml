@@ -5,218 +5,76 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Rolling deploy to VPS
-        uses: appleboy/ssh-action@v1.0.3
+      # Le runner rejoint le tailnet comme nœud éphémère tag:ci, qui n'a accès
+      # qu'au port 22 des serveurs. La clé de deploy@vpsjim porte une commande
+      # forcée : le serveur va chercher lui-même ce SHA, vérifie qu'il est sur
+      # main, fait le checkout dans ~/mediajanitor et écrit .env depuis le bundle
+      # (stdin). Le déploiement progressif (redis, backend, celery-worker,
+      # celery-beat, frontend, chacun healthy avant le suivant), la sonde /health
+      # et le retour arrière sur les images :previous se font côté serveur
+      # (vps-infra/vpsjim/deploy-project, conf /etc/deploy-projects/mediajanitor.conf).
+      - uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/mediajanitor
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: 100.72.225.10
 
-            # Pull latest code
-            git pull origin main
-
-            # Write environment variables from GitHub Secrets (owner-only permissions)
-            install -m 600 /dev/null .env
-            echo "SECRET_KEY=${{ secrets.SECRET_KEY }}" > .env
-            echo "SMTP2GO_API_KEY=${{ secrets.SMTP2GO_API_KEY }}" >> .env
-            echo "SMTP_FROM_EMAIL=${{ secrets.SMTP_FROM_EMAIL }}" >> .env
-            echo "FRONTEND_URL=${{ secrets.FRONTEND_URL }}" >> .env
-            echo "SLACK_WEBHOOK_NEW_USERS=${{ secrets.SLACK_WEBHOOK_NEW_USERS }}" >> .env
-            echo "HUB_BASE_URL=${{ secrets.HUB_BASE_URL }}" >> .env
-            echo "HUB_APP_ALERT_TOKEN=${{ secrets.HUB_APP_ALERT_TOKEN }}" >> .env
-            echo "HUB_PING_TOKEN=${{ secrets.HUB_PING_TOKEN }}" >> .env
-            echo "HUB_ALERT_USER_EMAIL=${{ secrets.HUB_ALERT_USER_EMAIL }}" >> .env
-            echo "DISABLE_SIGNUPS=${{ secrets.DISABLE_SIGNUPS }}" >> .env
-            echo "REDIS_PASSWORD=${{ secrets.REDIS_PASSWORD }}" >> .env
-
-            # Never let prod fall back to the docker-compose dev password
-            grep -qE '^REDIS_PASSWORD=.{32,}$' .env || { echo "REDIS_PASSWORD secret missing or too short"; exit 1; }
-
-            # Tag current images as :previous for rollback capability
-            echo "Tagging current images for rollback..."
-            docker tag mediajanitor_backend:latest mediajanitor_backend:previous 2>/dev/null || echo "No existing backend image to tag"
-            docker tag mediajanitor_frontend:latest mediajanitor_frontend:previous 2>/dev/null || echo "No existing frontend image to tag"
-
-            # Clean up old Docker resources to free disk space (but keep :previous tagged images)
-            echo "Cleaning up Docker resources..."
-            docker system prune -f
-            docker image prune -f --filter "until=24h" --filter "label!=rollback"
-
-            # ============================================
-            # ROLLING DEPLOYMENT - Zero-downtime updates
-            # ============================================
-            # Deploy services one at a time to minimize downtime
-            # Order: redis (infra) -> backend -> celery workers -> frontend
-
-            echo ""
-            echo "=== Starting Rolling Deployment ==="
-            echo ""
-
-            # Helper function to wait for a service to be healthy
-            wait_for_healthy() {
-              local service=$1
-              local max_attempts=${2:-30}
-              local attempt=1
-
-              echo "Waiting for $service to be healthy..."
-              while [ $attempt -le $max_attempts ]; do
-                local health=$(docker compose --compatibility ps -q $service | xargs -r docker inspect --format='{{.State.Health.Status}}' 2>/dev/null || echo "none")
-                if [ "$health" = "healthy" ]; then
-                  echo "$service is healthy!"
-                  return 0
-                fi
-                echo "  Attempt $attempt/$max_attempts - status: $health"
-                sleep 5
-                attempt=$((attempt + 1))
-              done
-              echo "$service failed to become healthy after $max_attempts attempts"
-              return 1
-            }
-
-            # 1. Update Redis (if image changed - usually just restart)
-            echo "[1/5] Updating redis..."
-            docker compose --compatibility up -d --no-deps redis
-            wait_for_healthy redis 12 || { echo "Redis update failed"; exit 1; }
-
-            # 2. Update backend (build new image, start new container)
-            echo ""
-            echo "[2/5] Updating backend..."
-            docker compose --compatibility up -d --no-deps --build backend
-            wait_for_healthy backend 30 || { echo "Backend update failed"; exit 1; }
-
-            # Verify backend is responding to requests
-            echo "Verifying backend API..."
-            if ! curl -sf http://localhost:8080/health > /dev/null 2>&1; then
-              echo "Backend API not responding!"
-              exit 1
-            fi
-            echo "Backend API responding!"
-
-            # 3. Update celery-worker (build new image, start new container)
-            echo ""
-            echo "[3/5] Updating celery-worker..."
-            docker compose --compatibility up -d --no-deps --build celery-worker
-            wait_for_healthy celery-worker 30 || { echo "Celery worker update failed"; exit 1; }
-
-            # 4. Update celery-beat (build new image, start new container)
-            echo ""
-            echo "[4/5] Updating celery-beat..."
-            docker compose --compatibility up -d --no-deps --build celery-beat
-            wait_for_healthy celery-beat 20 || { echo "Celery beat update failed"; exit 1; }
-
-            # 5. Update frontend (build new image, start new container)
-            echo ""
-            echo "[5/5] Updating frontend..."
-            docker compose --compatibility up -d --no-deps --build frontend
-            wait_for_healthy frontend 24 || { echo "Frontend update failed"; exit 1; }
-
-            echo ""
-            echo "=== Rolling Deployment Complete ==="
-            echo ""
-
-            # Show final status
-            docker compose --compatibility ps
-            df -h / | tail -1
-
-      - name: Final health verification and cleanup
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USERNAME }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          script: |
-            cd ~/mediajanitor
-
-            echo "=== Final Health Verification ==="
-            echo ""
-
-            # Verify all services are running and healthy
-            ALL_HEALTHY=true
-
-            # Check backend API
-            echo "Checking backend API..."
-            if curl -sf http://localhost:8080/health > /dev/null 2>&1; then
-              echo "✓ Backend API is healthy"
-            else
-              echo "✗ Backend API not responding"
-              ALL_HEALTHY=false
-            fi
-
-            # Check container health statuses
-            for service in redis backend celery-worker celery-beat; do
-              health=$(docker compose --compatibility ps -q $service | xargs -r docker inspect --format='{{.State.Health.Status}}' 2>/dev/null || echo "none")
-              if [ "$health" = "healthy" ]; then
-                echo "✓ $service container is healthy"
-              else
-                echo "✗ $service container status: $health"
-                ALL_HEALTHY=false
-              fi
+      - name: Deploy on server
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          SMTP2GO_API_KEY: ${{ secrets.SMTP2GO_API_KEY }}
+          SMTP_FROM_EMAIL: ${{ secrets.SMTP_FROM_EMAIL }}
+          FRONTEND_URL: ${{ secrets.FRONTEND_URL }}
+          SLACK_WEBHOOK_NEW_USERS: ${{ secrets.SLACK_WEBHOOK_NEW_USERS }}
+          HUB_BASE_URL: ${{ secrets.HUB_BASE_URL }}
+          HUB_APP_ALERT_TOKEN: ${{ secrets.HUB_APP_ALERT_TOKEN }}
+          HUB_PING_TOKEN: ${{ secrets.HUB_PING_TOKEN }}
+          HUB_ALERT_USER_EMAIL: ${{ secrets.HUB_ALERT_USER_EMAIL }}
+          DISABLE_SIGNUPS: ${{ secrets.DISABLE_SIGNUPS }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          # Never let prod fall back to the docker-compose dev password
+          [[ "$REDIS_PASSWORD" =~ ^.{32,}$ ]] || { echo "::error::REDIS_PASSWORD secret missing or too short"; exit 1; }
+          key="$RUNNER_TEMP/deploy_key"; kh="$RUNNER_TEMP/known_hosts"; b="$RUNNER_TEMP/bundle"
+          trap 'rm -f "$key" "$b"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$kh"
+          {
+            echo '--- app.env'
+            for name in SECRET_KEY SMTP2GO_API_KEY SMTP_FROM_EMAIL FRONTEND_URL SLACK_WEBHOOK_NEW_USERS HUB_BASE_URL HUB_APP_ALERT_TOKEN HUB_PING_TOKEN HUB_ALERT_USER_EMAIL DISABLE_SIGNUPS REDIS_PASSWORD; do
+              value="${!name:-}"
+              while [[ "$value" == *$'\n' || "$value" == *$'\r' ]]; do value="${value%?}"; done
+              [[ "$value" != *$'\n'* ]] || { echo "::error::$name contient un retour à la ligne"; exit 1; }
+              printf '%s=%s\n' "$name" "$value"
             done
+          } > "$b"
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
+            deploy@100.72.225.10 "$GITHUB_SHA" < "$b"
 
-            health=$(docker compose --compatibility ps -q frontend | xargs -r docker inspect --format='{{.State.Health.Status}}' 2>/dev/null || echo "none")
-            if [ "$health" = "healthy" ]; then
-              echo "✓ Frontend container is healthy"
-            else
-              echo "✗ Frontend container is $health"
-              ALL_HEALTHY=false
-            fi
-
-            echo ""
-
-            if [ "$ALL_HEALTHY" = true ]; then
-              echo "=== Deployment Successful! ==="
-              echo "Cleaning up previous images..."
-              docker rmi mediajanitor_backend:previous 2>/dev/null || true
-              docker rmi mediajanitor_frontend:previous 2>/dev/null || true
-              echo "Done!"
-              exit 0
-            fi
-
-            echo "=== Deployment Verification Failed ==="
-            echo ""
-            echo "=== Service logs ==="
-            docker compose --compatibility logs --tail=30 backend
-            echo ""
-            docker compose --compatibility logs --tail=10 celery-worker
-            echo ""
-
-            # Attempt rollback if previous images exist
-            echo ""
-            echo "=== Attempting Rollback ==="
-            if docker image inspect mediajanitor_backend:previous > /dev/null 2>&1; then
-              echo "Previous images found, rolling back all services..."
-
-              # Stop all current containers
-              docker compose --compatibility down
-
-              # Restore previous images
-              docker tag mediajanitor_backend:previous mediajanitor_backend:latest
-              docker tag mediajanitor_frontend:previous mediajanitor_frontend:latest
-
-              # Start all services with previous images
-              docker compose --compatibility up -d
-
-              echo "Rollback complete. Verifying..."
-              sleep 15
-
-              if curl -sf http://localhost:8080/health > /dev/null 2>&1; then
-                echo "Rollback successful - previous version is running"
-              else
-                echo "Rollback health check failed - manual intervention required"
-              fi
-            else
-              echo "No previous images available for rollback"
-              echo "Manual intervention required"
-            fi
-
-            exit 1
+  health:
+    runs-on: ubuntu-latest
+    needs: deploy
+    steps:
+      - name: Health check
+        run: |
+          for i in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' https://mediajanitor.com/ || true)
+            if [ "$code" = "200" ]; then echo "OK on attempt $i"; exit 0; fi
+            echo "Attempt $i: HTTP '$code', retrying in 5s..."
+            sleep 5
+          done
+          exit 1
